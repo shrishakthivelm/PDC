@@ -1,0 +1,652 @@
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+MATRIX SORTING 
+
+#include <stdio.h>
+#include <omp.h>
+
+#define N 4
+
+void print_matrix(int matrix[N][N]) {
+    for(int i = 0; i < N; i++) {
+        for(int j = 0; j < N; j++)
+            printf("%4d ", matrix[i][j]);
+        printf("\n");
+    }
+    printf("\n");
+}
+
+int main() {
+
+    int matrix[N][N] = {
+        {12, 7, 3, 9},
+        {15, 2, 8, 1},
+        {6, 10, 14, 4},
+        {11, 5, 13, 16}
+    };
+
+    printf("Original Matrix:\n");
+    print_matrix(matrix);
+
+    int total = N * N;
+
+    #pragma omp parallel
+    {
+        for(int phase = 0; phase < total; phase++) {
+
+            if(phase % 2 == 0) {
+                // Even phase
+                #pragma omp for
+                for(int k = 0; k < total - 1; k += 2) {
+
+                    int r1 = k / N;
+                    int c1 = k % N;
+
+                    int r2 = (k + 1) / N;
+                    int c2 = (k + 1) % N;
+
+                    if(matrix[r1][c1] > matrix[r2][c2]) {
+                        int temp = matrix[r1][c1];
+                        matrix[r1][c1] = matrix[r2][c2];
+                        matrix[r2][c2] = temp;
+                    }
+                }
+            }
+            else {
+                // Odd phase
+                #pragma omp for
+                for(int k = 1; k < total - 1; k += 2) {
+
+                    int r1 = k / N;
+                    int c1 = k % N;
+
+                    int r2 = (k + 1) / N;
+                    int c2 = (k + 1) % N;
+
+                    if(matrix[r1][c1] > matrix[r2][c2]) {
+                        int temp = matrix[r1][c1];
+                        matrix[r1][c1] = matrix[r2][c2];
+                        matrix[r2][c2] = temp;
+                    }
+                }
+            }
+
+            #pragma omp barrier
+        }
+    }
+
+    printf("Sorted Matrix:\n");
+    print_matrix(matrix);
+
+    return 0;
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////
+
+RUNNER
+
+#include <iostream>
+#include <omp.h>
+#include <unistd.h>
+#include <cstdlib>
+
+using namespace std;
+
+#define MAX_RUNNERS 10
+#define WAIT_TIME 2    // yyyy
+#define MAX_ALONE 3
+#define MAX_MISS 3
+
+// --- SHARED STATE ---
+// 0=IDLE, 1=GATHERING, 2=RUNNING, 3=FINISHING
+int session_state = 0; 
+
+int runners_in_session = 0;
+int runners_finished = 0;
+int current_session_id = 0;
+
+int main() {
+    omp_set_num_threads(MAX_RUNNERS);
+    srand(time(0));
+
+    // Stats arrays (local to logic, but shared memory)
+    int total_runs[MAX_RUNNERS] = {0};
+    int total_missed[MAX_RUNNERS] = {0};
+    int total_alone[MAX_RUNNERS] = {0};
+
+    #pragma omp parallel shared(session_state, runners_in_session, runners_finished, current_session_id)
+    {
+        int id = omp_get_thread_num();
+        int active = 1;
+
+        while(active) {
+            // 1. Simulate Studying
+            sleep(rand() % 3);
+
+            int my_role = -1; // 0=Missed, 1=Leader, 2=Follower
+            int my_sess_id = -1;
+
+            // 2. Try to Join or Start Session
+            #pragma omp critical
+            {
+                // Case A: Start new session
+                if (session_state == 0) { 
+                    session_state = 1; // GATHERING
+                    current_session_id++;
+                    runners_in_session = 1;
+                    runners_finished = 0;
+                    my_role = 1; // Leader
+                    my_sess_id = current_session_id;
+                    cout << "Runner " << id << " started session " << my_sess_id << endl;
+                }
+                // Case B: Join existing session (Only if GATHERING)
+                else if (session_state == 1) { 
+                    runners_in_session++;
+                    my_role = 2; // Follower
+                    my_sess_id = current_session_id;
+                    cout << "Runner " << id << " joined session " << my_sess_id << endl;
+                }
+                // Case C: Too late (RUNNING or FINISHING)
+                else {
+                    my_role = 0; // Missed
+                }
+            }
+
+            // 3. Handle Logic Based on Role
+            if (my_role == 0) {
+                // MISSED
+                total_missed[id]++;
+            }
+            else {
+                // JOINED (Leader or Follower)
+                
+                if (my_role == 1) { // Leader
+                    sleep(WAIT_TIME); // Wait for others
+                    
+                    #pragma omp critical
+                    {
+                        session_state = 2; // Start RUNNING (Gate Closed)
+                    }
+                } 
+                else { // Follower
+                    // Wait until Leader switches state to RUNNING (2)
+                    int s = 0;
+                    while(s < 2) {
+                        #pragma omp critical 
+                        s = session_state;
+                        usleep(1000); // Small sleep to prevent CPU burning
+                    }
+                }
+
+                // 4. Run
+                sleep(1); // Run duration
+
+                // 5. Check Alone Status (Safe to read shared var here as gate is closed)
+                int am_i_alone = 0;
+                #pragma omp critical
+                {
+                    if (runners_in_session == 1) am_i_alone = 1;
+                }
+                if (am_i_alone && my_role == 1) total_alone[id]++;
+
+                // 6. Finish and Wait (Team Spirit)
+                int ready_to_leave = 0;
+                
+                #pragma omp critical
+                {
+                    runners_finished++;
+                    total_runs[id]++;
+                    
+                    // If everyone finished, move to FINISHING state
+                    if (runners_finished == runners_in_session) {
+                        session_state = 3; 
+                    }
+                }
+
+                // Wait for everyone to finish
+                while(!ready_to_leave) {
+                    #pragma omp critical
+                    {
+                        // If logic: The last person sets state=3.
+                        // Leader is responsible for resetting to 0.
+                        // Followers wait for Leader to reset to 0 (or change ID).
+                        
+                        if (session_state == 3) {
+                            if (my_role == 1) { // Leader cleans up
+                                cout << "Session " << my_sess_id << " finished. Team leaving.\n";
+                                session_state = 0; // Reset to IDLE
+                                ready_to_leave = 1;
+                            } else {
+                                // Follower waits for state to become 0
+                            }
+                        } 
+                        else if (session_state == 0 && my_sess_id != current_session_id + 1) {
+                            // If state is 0, session is over, I can leave.
+                            ready_to_leave = 1;
+                        }
+                    }
+                    usleep(1000);
+                }
+            }
+
+            // 7. Check Attrition
+            if (total_missed[id] >= MAX_MISS || total_alone[id] >= MAX_ALONE) {
+                active = 0;
+            }
+        } // End While
+
+        #pragma omp critical
+        {
+            cout << "Runner " << id << " LEFT. Runs: " << total_runs[id] 
+                 << ", Missed: " << total_missed[id] 
+                 << ", Alone: " << total_alone[id] << endl;
+        }
+    }
+
+    return 0;
+}
+//////////////////////////////////////////////////////////////////////////////////////////////////
+PRODUCER CONSUMER
+// Producer Consumer:
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <omp.h>
+
+#define BUFFER_SIZE 5
+#define ITEMS_TO_PRODUCE 20
+
+int buffer[BUFFER_SIZE];
+int count = 0;          // number of items in buffer
+int in = 0;             // next write position
+int out = 0;            // next read position
+
+int main() {
+
+    #pragma omp parallel num_threads(4)
+    {
+        int id = omp_get_thread_num();
+
+        // Half producers, half consumers
+        if(id < 2) {
+            // PRODUCER
+            for(int item = 0; item < ITEMS_TO_PRODUCE; item++) {
+
+                int produced = 0;
+                while(!produced) {
+
+                    #pragma omp critical
+                    {
+                        if(count < BUFFER_SIZE) {
+                            buffer[in] = item;
+                            printf("Producer %d produced %d at %d\n",
+                                   id, item, in);
+
+                            in = (in + 1) % BUFFER_SIZE;
+                            count++;
+                            produced = 1;
+                        }
+                    }
+                }
+            }
+        }
+        else {
+            // CONSUMER
+            for(int i = 0; i < ITEMS_TO_PRODUCE; i++) {
+
+                int consumed = 0;
+                while(!consumed) {
+
+                    #pragma omp critical
+                    {
+                        if(count > 0) {
+                            int item = buffer[out];
+                            printf("Consumer %d consumed %d from %d\n",
+                                   id, item, out);
+
+                            out = (out + 1) % BUFFER_SIZE;
+                            count--;
+                            consumed = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma omp barrier
+
+        #pragma omp critical
+        {
+            if(id == 0)
+                printf("\nAll threads finished\n");
+        }
+    }
+
+    return 0;
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////
+
+ENUM SORT
+
+#include <stdio.h>
+#include <omp.h>
+
+void enum_sort(int arr[], int B[], int n) {
+	
+	int C[n];
+	#pragma omp parallel for
+	for(int i = 0;i < n;i++) {
+		C[i] = 0;
+	}
+
+	#pragma omp parallel for shared(arr, n)
+	for(int i = 0;i < n;i++) {
+		for(int j = 0;j < n;j++) {
+			if(arr[j] < arr[i] || (arr[i] == arr[j] && j < i)) {
+				C[i]++;
+			}
+		}
+	}
+
+	#pragma omp parallel for
+	for(int i = 0;i < n;i++) {
+		B[C[i]] = arr[i];
+	}
+}
+
+int main() {
+	int n;
+	printf("Emter numnber of elements: ");
+	scanf("%d", &n);
+	int B[n];
+        int arr[n];
+	printf("Enter the elements: \n");
+	for(int i = 0;i < n;i++) {
+		scanf("%d", &arr[i]);
+	}
+
+	enum_sort(arr, B, n);
+
+	for(int i=0;i<n;i++) {
+		printf("%d ", B[i]);
+	}
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+ODD EVEN SORT
+
+#include <stdio.h>
+#include <omp.h>
+
+void swap(int *a, int *b) {
+	int temp = *a;
+	*a = *b;
+	*b = temp;
+}
+
+void odd_even_sort(int arr[], int n) {
+	for(int phase=0;phase < n;phase++) {
+		if(phase % 2 == 0) {
+			#pragma omp parallel for shared(arr, n)
+			for(int i = 0;i < n - 1;i += 2) {
+				if(arr[i] > arr[i + 1]) {
+					swap(&arr[i], &arr[i + 1]);
+				}
+			}
+		}
+
+		else {
+			#pragma omp parallel for shared(arr, n)
+			for(int i = 1;i < n - 1; i += 2) {
+				if(arr[i] > arr[i + 1]) {
+					swap(&arr[i], &arr[i + 1]);
+				}
+			}
+		}
+	}
+}
+
+
+int main() {
+	int n;
+	printf("Enter number of elememts");
+	scanf("%d", &n);
+	int arr[n];
+	printf("Enter the elements");
+	for(int i = 0;i < n;i++){
+		scanf("%d", &arr[i]);
+	}
+
+	omp_set_num_threads(4);
+	odd_even_sort(arr, n);
+
+	for(int i = 0;i < n;i++)
+	{
+		printf("%d ", arr[i]);
+	}
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+QUICK SORT
+
+#include <stdio.h>
+#include <omp.h>
+
+
+int swap(int *a, int *b) {
+	int t =*a;
+	*a = *b;
+	*b = t;
+}
+
+int partition(int arr[], int low, int high) {
+	int pivot = arr[high];
+	int i = low - 1;
+	for(int j = low; j < high; j++) {
+		if(arr[j] <= pivot) {
+			i++;
+			swap(&arr[i], &arr[j]);
+		}
+	}
+	swap(&arr[i+1], &arr[high]);
+	return i + 1;
+}
+
+void quicksort(int arr[], int low, int high) {
+	if(low < high) {
+		int p = partition(arr, low, high);
+		#pragma omp parallel
+		quicksort(arr, low, p - 1);
+		
+		#pragma omp parallel
+		quicksort(arr, p + 1, high);
+	}
+}
+
+int main() {
+	int n = 7;
+	int arr[] = {8,7,6,5,4,3,2};
+	
+	#pragma omp parallel
+	{
+		#pragma omp single
+		quicksort(arr, 0, n - 1);
+	}
+
+	printf("Sorted array:\n");
+    	for (int i = 0; i < n; i++)
+        	printf("%d ", arr[i]);
+	return 0;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+MERGE BUBBLE & QUICK
+
+#include <iostream>
+#include <omp.h>
+#include <algorithm>
+#include <ctime>
+
+using namespace std;
+
+// --- UTILITIES ---
+void copyArray(int* src, int* dest, int n) {
+    for (int i = 0; i < n; i++) 
+    dest[i] = src[i];
+}
+
+// --- BUBBLE SORT (Parallel Odd-Even) ---
+void parallelBubbleSort(int* arr, int n) {
+    for (int i = 0; i < n; i++) {
+        if (i % 2 == 0) {
+            #pragma omp parallel for
+            for (int j = 0; j < n - 1; j += 2) {
+                if (arr[j] > arr[j + 1]) 
+                    swap(arr[j], arr[j + 1]);
+            }
+        } else {
+            #pragma omp parallel for
+            for (int j = 1; j < n - 1; j += 2) {
+                if (arr[j] > arr[j + 1]) 
+                    swap(arr[j], arr[j + 1]);
+            }
+        }
+    }
+}
+
+// --- MERGE SORT ---
+void merge(int* arr, int l, int m, int r) {
+
+    int n1 = m - l + 1;
+    int n2 = r - m;
+
+    int* L = new int[n1];
+    int* R = new int[n2];
+
+    for (int i = 0; i < n1; i++) 
+        L[i] = arr[l + i];
+
+    for (int j = 0; j < n2; j++) 
+        R[j] = arr[m + 1 + j];
+
+    int i = 0, j = 0, k = l;
+
+    while (i < n1 && j < n2) {
+
+        if (L[i] <= R[j]) 
+            arr[k++] = L[i++];
+        else 
+            arr[k++] = R[j++];
+    }
+    while (i < n1) 
+        arr[k++] = L[i++];
+
+    while (j < n2) 
+        arr[k++] = R[j++];
+
+    delete[] L; delete[] R;
+}
+
+void parallelMergeSort(int* arr, int l, int r) {
+    if (l < r) {
+        int m = l + (r - l) / 2;
+        // Limit depth to avoid overhead
+        if (r - l > 1000) {
+            #pragma omp task priority(1)
+            parallelMergeSort(arr, l, m);
+            #pragma omp task priority(1)
+            parallelMergeSort(arr, m + 1, r);
+            #pragma omp taskwait
+        } else {
+            parallelMergeSort(arr, l, m);
+            parallelMergeSort(arr, m + 1, r);
+        }
+        merge(arr, l, m, r);
+    }
+}
+
+// --- QUICK SORT ---
+int partition(int* arr, int low, int high) {
+    int pivot = arr[high];
+    int i = (low - 1);
+    for (int j = low; j < high; j++) {
+        if (arr[j] < pivot) {
+            i++;
+            swap(arr[i], arr[j]);
+        }
+    }
+    swap(arr[i + 1], arr[high]);
+    return (i + 1);
+}
+
+void parallelQuickSort(int* arr, int low, int high) {
+    if (low < high) {
+        int pi = partition(arr, low, high);
+        if (high - low > 1000) {
+            #pragma omp task
+            parallelQuickSort(arr, low, pi - 1);
+            #pragma omp task
+            parallelQuickSort(arr, pi + 1, high);
+            #pragma omp taskwait
+        } else {
+            parallelQuickSort(arr, low, pi - 1);
+            parallelQuickSort(arr, pi + 1, high);
+        }
+    }
+}
+
+// --- MAIN ---
+int main() {
+    const int N = 10000; // Smaller N for Bubble Sort comparison
+    int* data = new int[N];
+    int* temp = new int[N];
+
+    for (int i = 0; i < N; i++) data[i] = rand() % N; // add random data to data array
+
+    double start, end;
+
+    // Merge Sort
+    copyArray(data, temp, N);
+    
+    start = omp_get_wtime();
+    #pragma omp parallel
+    {
+        #pragma omp single
+        parallelMergeSort(temp, 0, N - 1);
+    }
+    end = omp_get_wtime(); //mesure execution time
+
+    cout << "Parallel Merge Sort: " << (end - start) << "s" << endl;
+
+    // Quick Sort
+    copyArray(data, temp, N);
+
+    start = omp_get_wtime();
+    #pragma omp parallel
+    {
+        #pragma omp single
+        parallelQuickSort(temp, 0, N - 1);
+    }
+    end = omp_get_wtime();
+    
+    cout << "Parallel Quick Sort: " << (end - start) << "s" << endl;
+
+    // Bubble Sort
+    copyArray(data, temp, N);
+
+    start = omp_get_wtime();
+
+    parallelBubbleSort(temp, N);
+
+    end = omp_get_wtime();
+
+    cout << "Parallel Bubble Sort: " << (end - start) << "s" << endl;
+
+    delete[] data;
+    delete[] temp;
+    return 0;
+}
